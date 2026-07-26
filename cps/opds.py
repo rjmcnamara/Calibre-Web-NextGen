@@ -1072,14 +1072,53 @@ def get_database_stats():
     return Response(json.dumps(stat), mimetype="application/json")
 
 
-@opds.route("/opds/thumb_240_240/<book_id>")
-@opds.route("/opds/cover_240_240/<book_id>")
-@opds.route("/opds/cover_90_90/<book_id>")
+# OPDS defines two distinct cover rels -- `http://opds-spec.org/image` for the
+# full image and `.../image/thumbnail` for a thumbnail. Both used to hang off
+# one view carrying all four legacy calibre-web cover routes, which ignored
+# which route the client asked for and called `get_book_cover(book_id)` with
+# no resolution. `get_book_cover_internal` gates its cache lookup on
+# `if resolution:`, so every path fell through to the unresized cover.jpg.
+#
+# Because both rels resolved through the same endpoint, `feed.xml` emitted the
+# *same* URL for each -- so the thumbnail rel was inert: a client asking for a
+# thumbnail received the full publisher cover, routinely 1-2 MB, and every
+# entry carried those bytes twice. `json.txt` collided the same way on its
+# `cover` / `thumbnail` keys.
+#
+# Splitting the view gives each rel its own URL and lets the thumbnail path
+# serve a cached tier. On size: COVER_THUMBNAIL_SMALL is the smallest tier the
+# thumbnail task generates, and the nearest one at or above the sizes this
+# codebase has historically called a cover thumbnail (the legacy 90_90 /
+# 240_240 route names below). Clients needing full resolution follow the
+# `image` rel, which is unchanged.
+#
+# Route order matters and is load-bearing: Werkzeug builds `url_for` from the
+# first-registered rule, and decorators apply bottom-up, so the bottom-most
+# @route is the one advertised in the feed. `/opds/thumbnail/` is listed last
+# deliberately -- advertising `thumb_240_240` would put a size in the URL that
+# we do not actually serve, reintroducing the mismatch this change removes.
+# The legacy paths stay registered for clients that hardcode them; none of
+# them is emitted by any template. tests/unit/test_opds_thumbnail_rel_
+# resolution.py pins the advertised URLs so a reorder can't silently regress.
+
+
 @opds.route("/opds/cover/<book_id>")
 @requires_basic_auth_if_no_ano
 def feed_get_cover(book_id):
+    """Full-size cover for the OPDS ``http://opds-spec.org/image`` rel."""
     abort_unless_opds_book_exposed(book_id)
     return get_book_cover(book_id)
+
+
+@opds.route("/opds/cover_90_90/<book_id>")
+@opds.route("/opds/cover_240_240/<book_id>")
+@opds.route("/opds/thumb_240_240/<book_id>")
+@opds.route("/opds/thumbnail/<book_id>")
+@requires_basic_auth_if_no_ano
+def feed_get_thumbnail(book_id):
+    """Cached thumbnail for the OPDS ``http://opds-spec.org/image/thumbnail`` rel."""
+    abort_unless_opds_book_exposed(book_id)
+    return get_book_cover(book_id, constants.COVER_THUMBNAIL_SMALL)
 
 
 @opds.route("/opds/readbooks")
